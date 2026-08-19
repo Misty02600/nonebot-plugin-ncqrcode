@@ -16,6 +16,10 @@ class _Unauthorized(NapCatError):
     pass
 
 
+class _InvalidResponse(NapCatError):
+    pass
+
+
 @dataclass(frozen=True, slots=True)
 class LoginStatus:
     online: bool
@@ -58,26 +62,34 @@ class NapCatClient:
         await self._post("/api/QQLogin/RestartNapCat", allow_disconnect=True)
 
     async def _post(self, path: str, *, allow_disconnect: bool = False) -> Any:
-        for attempt in range(2):
-            credential = await self._login(force=attempt > 0)
-            try:
-                response = await self._client.post(
-                    path,
-                    headers={"Authorization": f"Bearer {credential}"},
-                )
-            except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
-                if allow_disconnect:
-                    return None
-                raise NapCatError(f"NapCat WebUI 请求失败: {exc}") from exc
-            except httpx.HTTPError as exc:
-                raise NapCatError(f"NapCat WebUI 请求失败: {exc}") from exc
+        request_attempts = 1 if allow_disconnect else 2
+        for auth_attempt in range(2):
+            credential = await self._login(force=auth_attempt > 0)
+            for request_attempt in range(request_attempts):
+                headers = {"Authorization": f"Bearer {credential}"}
+                if request_attempt:
+                    headers["Connection"] = "close"
+                try:
+                    response = await self._client.post(path, headers=headers)
+                except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+                    if allow_disconnect:
+                        return None
+                    if request_attempt + 1 < request_attempts:
+                        continue
+                    raise NapCatError(f"NapCat WebUI 请求失败: {exc}") from exc
+                except httpx.HTTPError as exc:
+                    raise NapCatError(f"NapCat WebUI 请求失败: {exc}") from exc
 
-            try:
-                return _decode(response)
-            except _Unauthorized:
-                self._credential = None
-                if attempt:
-                    raise
+                try:
+                    return _decode(response)
+                except _Unauthorized:
+                    self._credential = None
+                    if auth_attempt:
+                        raise
+                    break
+                except _InvalidResponse:
+                    if request_attempt + 1 >= request_attempts:
+                        raise
         raise _Unauthorized("NapCat WebUI 鉴权失败")
 
     async def _login(self, *, force: bool = False) -> str:
@@ -85,11 +97,28 @@ class NapCatClient:
             return self._credential
 
         digest = hashlib.sha256(f"{self._token}.napcat".encode()).hexdigest()
-        try:
-            response = await self._client.post("/api/auth/login", json={"hash": digest})
-        except httpx.HTTPError as exc:
-            raise NapCatError(f"无法连接 NapCat WebUI: {exc}") from exc
-        data = _decode(response)
+        for attempt in range(2):
+            try:
+                response = await self._client.post(
+                    "/api/auth/login",
+                    json={"hash": digest},
+                    headers={"Connection": "close"},
+                )
+            except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
+                if attempt:
+                    raise NapCatError(f"无法连接 NapCat WebUI: {exc}") from exc
+                continue
+            except httpx.HTTPError as exc:
+                raise NapCatError(f"无法连接 NapCat WebUI: {exc}") from exc
+            try:
+                data = _decode(response)
+            except _InvalidResponse:
+                if attempt:
+                    raise
+                continue
+            break
+        else:
+            raise NapCatError("无法连接 NapCat WebUI")
         if not isinstance(data, dict) or not data.get("Credential"):
             raise _Unauthorized("NapCat WebUI 未返回 Credential")
         self._credential = str(data["Credential"])
@@ -103,15 +132,24 @@ def _decode(response: httpx.Response) -> Any:
     try:
         payload = response.json()
     except ValueError as exc:
-        raise NapCatError("NapCat WebUI 返回非 JSON 数据") from exc
+        raise _InvalidResponse(
+            f"NapCat WebUI 返回非 JSON 数据（{_response_summary(response)}）"
+        ) from exc
     if not isinstance(payload, dict):
-        raise NapCatError("NapCat WebUI 返回格式无效")
+        raise _InvalidResponse(
+            f"NapCat WebUI 返回格式无效（{_response_summary(response)}）"
+        )
     message = str(payload.get("message") or payload.get("wording") or "")
     if response.is_error or payload.get("code") != 0:
         if message.casefold() == "unauthorized":
             raise _Unauthorized(message)
         raise NapCatError(message or f"NapCat WebUI API 错误: {payload.get('code')}")
     return payload.get("data")
+
+
+def _response_summary(response: httpx.Response) -> str:
+    content_type = response.headers.get("Content-Type", "未知 Content-Type")
+    return f"HTTP {response.status_code}, {content_type}"
 
 
 def _optional_text(value: Any) -> str | None:
