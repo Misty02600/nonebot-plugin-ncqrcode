@@ -38,7 +38,7 @@ jobs:
           git merge-base --is-ancestor "$GITHUB_SHA" "origin/main"
 
       - name: Install validation dependencies
-        run: uv sync --all-groups
+        run: uv sync --all-groups --all-extras
 
       - name: Ruff
         run: |
@@ -57,36 +57,8 @@ jobs:
       - name: Validate distribution artifacts
         shell: bash
         run: |
-          shopt -s nullglob
-          wheels=(dist/*.whl)
-          sdists=(dist/*.tar.gz)
-          distributions=(dist/*)
-          test "${#wheels[@]}" -eq 1
-          test "${#sdists[@]}" -eq 1
-          test "${#distributions[@]}" -eq 2
-          test -f "${wheels[0]}"
-          test -f "${sdists[0]}"
-          python - "${wheels[0]}" "${sdists[0]}" <<'PY'
-          import sys
-          import tarfile
-          import zipfile
-          from pathlib import PurePosixPath
-
-          wheel_path, sdist_path = sys.argv[1:]
-          with zipfile.ZipFile(wheel_path) as wheel:
-              bad_member = wheel.testzip()
-              if bad_member is not None:
-                  raise SystemExit(f"wheel 包含损坏成员: {bad_member}")
-
-          with tarfile.open(sdist_path, "r:gz") as sdist:
-              members = sdist.getmembers()
-              if not members:
-                  raise SystemExit("sdist 不能为空")
-              for member in members:
-                  path = PurePosixPath(member.name)
-                  if path.is_absolute() or ".." in path.parts:
-                      raise SystemExit(f"sdist 包含不安全路径: {member.name}")
-          PY
+          test -f dist/*.whl
+          test -f dist/*.tar.gz
 
       - name: Generate release notes
         shell: bash

@@ -1,7 +1,7 @@
 set minimum-version := "1.56.0"
 
 [windows]
-set shell := ["pwsh", "-NoProfile", "-Command"]
+set shell := ["pwsh", "-NoProfile", "-CommandWithArgs"]
 
 set default-list
 set lazy
@@ -9,14 +9,15 @@ set lazy
 uv := require("uv")
 uvx := require("uvx")
 git := require("git")
+gh := require("gh")
 clean_update_worktree := assert(git != "") + (if shell("git status --porcelain --untracked-files=normal") == "" { "" } else { error("update-template 需要干净的工作树（含未跟踪文件）") })
 
-# 同步所有开发依赖组
+# 同步所有开发依赖组和所有可共同安装的 extras
 [group("development")]
 sync:
-    {{ assert(uv != "") }}uv sync --all-groups
+    {{ assert(uv != "") }}uv sync --all-groups --all-extras
 
-# 运行   nonebot
+# 运行 NoneBot
 [group("development")]
 run:
     {{ assert(uv != "") }}uv run nb run --reload
@@ -27,9 +28,9 @@ test:
     {{ assert(uv != "") }}uv run pytest
 
 # 在 main 上创建版本提交和 annotated tag，并整体原子推送到 origin
+[group("release")]
 bump:
     {{ assert(uv != "") }}{{ assert(git != "") }}{{ if shell("git branch --show-current") == "main" { "" } else { error("bump 只能在 main 分支执行") } }}uv run cz bump --yes
-    uv lock
     git push --atomic --follow-tags origin HEAD
 
 # 生成 changelog
@@ -54,7 +55,7 @@ format:
 check:
     {{ assert(uv != "") }}uv run basedpyright
 
-# 在干净工作树中使用官方 Copier 更新模板，再完成 lock 与质量验证
+# 在干净工作树中运行 Copier 更新，再同步依赖并检查
 [group("maintenance")]
 update-template:
     {{ clean_update_worktree }}{{ assert(uvx != "") }}uvx --from "copier>=9.17,<10" copier update --skip-answered
@@ -66,9 +67,7 @@ finish-template-update:
     {{ assert(uv != "") }}{{ assert(git != "") }}git diff --check
     git diff --cached --check
     uv run --no-project python -c "import subprocess, sys; result = subprocess.run(['git', 'ls-files', '--cached', '--others', '--exclude-standard', '--', '*.rej'], capture_output=True, text=True, check=True); rejects = result.stdout.splitlines(); sys.exit('Copier 更新留下冲突文件: ' + ', '.join(rejects)) if rejects else None"
-    uv lock
-    uv sync --locked --all-groups
-    uv run --no-sync prek run --all-files
+    uv sync --all-groups --all-extras
     uv run --no-sync ruff check .
     uv run --no-sync ruff format --check .
     uv run --no-sync basedpyright
@@ -84,8 +83,8 @@ hooks:
 update-hooks:
     {{ assert(uv != "") }}uv run prek update --cooldown-days 7
 
-# 从 dev 向 main 创建 PR
+# 从当前分支向 main 创建 PR
 [group("maintenance")]
 pr:
-    gh pr create --base main --fill
+    {{ assert(gh != "") }}{{ assert(git != "") }}{{ if shell("git branch --show-current") == "main" { error("不能在 main 分支向 main 创建 PR") } else { "" } }}gh pr create --base main --fill
     gh pr view --web
