@@ -166,9 +166,13 @@ async def patched_handlers(
     monkeypatch.setattr(handlers, "QR_POLL_INTERVAL", 0.0)
     monkeypatch.setattr(handlers, "RECOVERY_TIMEOUT", 1.0)
     monkeypatch.setattr(handlers, "QR_WAIT_TIMEOUT", 0.05)
-    monkeypatch.setattr(handlers, "monitor_started_at", 0.0)
-    monkeypatch.setattr(handlers, "last_activity_at", 0.0)
-    monkeypatch.setattr(handlers, "last_probe_at", 0.0)
+    monkeypatch.setattr(
+        handlers,
+        "monitor_started_at",
+        handlers.monotonic() - handlers.LIVENESS_CHECK_INTERVAL - 1.0,
+    )
+    monkeypatch.setattr(handlers, "last_activity_at", None)
+    monkeypatch.setattr(handlers, "last_probe_at", None)
     monkeypatch.setattr(handlers, "account_verified", False)
     monkeypatch.setattr(handlers, "account_mismatch_notified", False)
     handlers.incident.reset()
@@ -534,7 +538,7 @@ async def test_check_once_separates_failure_kinds_and_tracks_qr_delivery_only_on
 
     # 保存通知目标并越过刷码退避，再验证成功送达后正确累计
     await patched_handlers.target_store.save(Target(id="999999", private=True))
-    patched_handlers.incident.last_qr_attempt = 0.0
+    patched_handlers.incident.last_qr_attempt = None
     await patched_handlers.check_once()
     assert patched_handlers.incident.qr_count == 1
     assert patched_handlers.incident.last_qr == "https://qr.test/new-2"
@@ -698,8 +702,12 @@ async def test_check_once_zombie_auto_restarts_once_and_recovers_after_qr_login(
     assert fake_client.debug_calls == []
 
     # 模拟空闲超过阈值，第 1 次 suspect 仅累计计数
-    monkeypatch.setattr(patched_handlers, "last_activity_at", 0.0)
-    monkeypatch.setattr(patched_handlers, "monitor_started_at", 0.0)
+    monkeypatch.setattr(patched_handlers, "last_activity_at", None)
+    monkeypatch.setattr(
+        patched_handlers,
+        "monitor_started_at",
+        monotonic() - patched_handlers.LIVENESS_CHECK_INTERVAL - 1.0,
+    )
     await patched_handlers.check_once()
     assert patched_handlers.incident.probe_failures == 1
     assert patched_handlers.incident.active is False
@@ -758,7 +766,7 @@ async def test_check_once_does_not_loop_restart_if_still_zombie_after_auto_resta
     assert any("自动重启后仍疑似假在线" in text for text in delivered)
 
     # 即使之后再次到达复查周期且仍然 suspect，也绝不循环重启第二次
-    monkeypatch.setattr(patched_handlers, "last_probe_at", 0.0)
+    monkeypatch.setattr(patched_handlers, "last_probe_at", None)
     await patched_handlers.check_once()
     assert fake_client.restart_calls == 1
     assert patched_handlers.incident.active is True
@@ -827,12 +835,12 @@ async def test_track_bot_activity_ignores_heartbeat_and_records_real_message(
             interval=30000,
         )
         await patched_handlers.track_bot_activity(monitored_bot, heartbeat)
-        assert patched_handlers.last_activity_at == 0.0
+        assert patched_handlers.last_activity_at is None
 
         other_msg = _make_private_event("hi", self_id=987654321)
         await patched_handlers.track_bot_activity(other_bot, other_msg)
-        assert patched_handlers.last_activity_at == 0.0
+        assert patched_handlers.last_activity_at is None
 
         monitored_msg = _make_private_event("hi", self_id=123456789)
         await patched_handlers.track_bot_activity(monitored_bot, monitored_msg)
-        assert patched_handlers.last_activity_at > 0.0
+        assert patched_handlers.last_activity_at is not None

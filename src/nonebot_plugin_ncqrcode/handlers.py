@@ -59,7 +59,7 @@ class _Incident:
     probe_failures: int = 0
     zombie: bool = False
     restart_attempted: bool = False
-    last_qr_attempt: float = 0.0
+    last_qr_attempt: float | None = None
     last_qr: str | None = None
     qr_count: int = 0
 
@@ -78,7 +78,7 @@ class _Incident:
         self.probe_failures = 0
         self.zombie = False
         self.restart_attempted = False
-        self.last_qr_attempt = 0.0
+        self.last_qr_attempt = None
         self.last_qr = None
         self.qr_count = 0
 
@@ -99,8 +99,8 @@ incident = _Incident()
 operation_lock = asyncio.Lock()
 monitor_task: asyncio.Task[None] | None = None
 monitor_started_at = monotonic()
-last_activity_at = 0.0
-last_probe_at = 0.0
+last_activity_at: float | None = None
+last_probe_at: float | None = None
 account_verified = False
 account_mismatch_notified = False
 
@@ -182,7 +182,9 @@ async def _manual_qrcode(bot: Bot, session: Uninfo) -> UniMessage:
             probe_started_at = monotonic()
             last_probe_at = probe_started_at
             probe = await probe_liveness(current_client, account_id)
-            if last_activity_at > probe_started_at or probe.verdict == "healthy":
+            if (
+                last_activity_at is not None and last_activity_at > probe_started_at
+            ) or probe.verdict == "healthy":
                 incident.probe_failures = 0
                 if incident.active:
                     incident.reset()
@@ -326,7 +328,10 @@ async def check_once() -> None:
         now = monotonic()
         if incident.qr_count >= config.ncqrcode_max_qr_notifications:
             return
-        if now - incident.last_qr_attempt < QR_REFRESH_INTERVAL:
+        if (
+            incident.last_qr_attempt is not None
+            and now - incident.last_qr_attempt < QR_REFRESH_INTERVAL
+        ):
             return
 
         incident.last_qr_attempt = now
@@ -374,7 +379,9 @@ async def _handle_online_status(
         incident.reset()
         return
 
-    if last_activity_at > last_probe_at:
+    if last_activity_at is not None and (
+        last_probe_at is None or last_activity_at > last_probe_at
+    ):
         incident.probe_failures = 0
         if incident.active and incident.zombie:
             await _notify_text(f"{_prefix()} 已恢复在线")
@@ -382,16 +389,21 @@ async def _handle_online_status(
             return
 
     now = monotonic()
+    idle_since = (
+        monitor_started_at
+        if last_activity_at is None
+        else max(last_activity_at, monitor_started_at)
+    )
     need_fast_confirm = not incident.active and incident.probe_failures > 0
     need_idle_probe = (
         not incident.active
-        and now - max(last_activity_at, monitor_started_at) >= LIVENESS_CHECK_INTERVAL
-        and now - last_probe_at >= LIVENESS_CHECK_INTERVAL
+        and now - idle_since >= LIVENESS_CHECK_INTERVAL
+        and (last_probe_at is None or now - last_probe_at >= LIVENESS_CHECK_INTERVAL)
     )
     need_zombie_recheck = (
         incident.active
         and incident.zombie
-        and now - last_probe_at >= LIVENESS_CHECK_INTERVAL
+        and (last_probe_at is None or now - last_probe_at >= LIVENESS_CHECK_INTERVAL)
     )
     if not (need_fast_confirm or need_idle_probe or need_zombie_recheck):
         return
@@ -401,7 +413,7 @@ async def _handle_online_status(
     probe = await probe_liveness(current_client, account_id)
 
     # 探活期间收到真实事件，丢弃可能过期的异常结果
-    if last_activity_at > probe_started_at:
+    if last_activity_at is not None and last_activity_at > probe_started_at:
         incident.probe_failures = 0
         if incident.active and incident.zombie:
             await _notify_text(f"{_prefix()} 已恢复在线")
@@ -447,7 +459,9 @@ async def _handle_online_status(
         post_probe_started_at = monotonic()
         last_probe_at = post_probe_started_at
         post_probe = await probe_liveness(current_client, account_id)
-        if last_activity_at > post_probe_started_at or post_probe.verdict == "healthy":
+        if (
+            last_activity_at is not None and last_activity_at > post_probe_started_at
+        ) or post_probe.verdict == "healthy":
             await _notify_text(f"{_prefix()} 已恢复在线")
             incident.reset()
         elif post_probe.verdict == "suspect":
