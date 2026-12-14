@@ -12,11 +12,27 @@ class NapCatError(RuntimeError):
     pass
 
 
+class NapCatTransportError(NapCatError):
+    """NapCat WebUI 通信或重启过渡期内的临时错误。"""
+
+
+class NapCatTimeoutError(NapCatTransportError):
+    """NapCat WebUI 请求超时。"""
+
+
+class NapCatUnsupportedError(NapCatError):
+    """当前 NapCat 版本不支持目标 WebUI 或 Debug 接口。"""
+
+
+class NapCatActionError(NapCatError):
+    """NapCat Debug 接口返回的内层 OneBot 业务失败。"""
+
+
 class _Unauthorized(NapCatError):
     pass
 
 
-class _InvalidResponse(NapCatError):
+class _InvalidResponse(NapCatTransportError):
     pass
 
 
@@ -25,6 +41,15 @@ class LoginStatus:
     online: bool
     offline: bool
     qrcode: str | None = None
+    login_phase: str | None = None
+    login_error: str | None = None
+    qr_login_accepted: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RefreshResult:
+    qrcode: str | None = None
+    restarting: bool = False
 
 
 class NapCatClient:
@@ -47,10 +72,24 @@ class NapCatClient:
             online=is_login and not is_offline,
             offline=is_offline,
             qrcode=_optional_text(data.get("qrcodeurl")),
+            login_phase=_optional_text(data.get("loginPhase")),
+            login_error=_optional_text(data.get("loginError")),
+            qr_login_accepted=bool(data.get("qrLoginAccepted")),
         )
 
-    async def refresh_qrcode(self) -> None:
-        await self._post("/api/QQLogin/RefreshQRcode")
+    async def refresh_qrcode(self) -> RefreshResult:
+        # NapCat 内部刷新最多等待 10 秒，放宽超时且避免非幂等重放
+        data = await self._post(
+            "/api/QQLogin/RefreshQRcode",
+            retry_transport=False,
+            request_timeout=15.0,
+        )
+        if not isinstance(data, dict):
+            return RefreshResult()
+        return RefreshResult(
+            qrcode=_optional_text(data.get("qrcodeurl")),
+            restarting=bool(data.get("restarting")),
+        )
 
     async def qrcode(self) -> str:
         data = await self._post("/api/QQLogin/GetQQLoginQrcode")
@@ -59,10 +98,57 @@ class NapCatClient:
         return str(data["qrcode"])
 
     async def restart(self) -> None:
-        await self._post("/api/QQLogin/RestartNapCat", allow_disconnect=True)
+        await self._post(
+            "/api/QQLogin/RestartNapCat",
+            allow_disconnect=True,
+            retry_transport=False,
+        )
 
-    async def _post(self, path: str, *, allow_disconnect: bool = False) -> Any:
-        request_attempts = 1 if allow_disconnect else 2
+    async def login_uin(self) -> str | None:
+        """读取 NapCat WebUI 当前登录的 QQ 号，未登录或无数据时返回 None。"""
+        data = await self._post("/api/QQLogin/GetQQLoginInfo")
+        if not isinstance(data, dict):
+            return None
+        return _optional_text(data.get("uin"))
+
+    async def debug_call(
+        self,
+        action: str,
+        params: dict[str, Any] | None = None,
+        *,
+        request_timeout: float = 15.0,
+    ) -> Any:
+        """通过 NapCat WebUI Debug 接口执行 OneBot 动作并解包内层响应。"""
+        data = await self._post(
+            "/api/Debug/call",
+            payload={"action": action, "params": params or {}},
+            retry_transport=False,
+            request_timeout=request_timeout,
+        )
+        if not isinstance(data, dict):
+            raise _InvalidResponse("NapCat Debug API 返回格式无效")
+        if data.get("status") == "ok" and data.get("retcode") == 0:
+            return data.get("data")
+        message = str(data.get("message") or data.get("wording") or "")
+        if "不支持" in message:
+            raise NapCatUnsupportedError(message)
+        raise NapCatActionError(
+            message or f"NapCat OneBot API 错误: {data.get('retcode')}"
+        )
+
+    async def _post(
+        self,
+        path: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        allow_disconnect: bool = False,
+        retry_transport: bool = True,
+        request_timeout: float | None = None,
+    ) -> Any:
+        request_attempts = 1 if (allow_disconnect or not retry_transport) else 2
+        effective_timeout = (
+            httpx.USE_CLIENT_DEFAULT if request_timeout is None else request_timeout
+        )
         for auth_attempt in range(2):
             credential = await self._login(force=auth_attempt > 0)
             for request_attempt in range(request_attempts):
@@ -70,15 +156,22 @@ class NapCatClient:
                 if request_attempt:
                     headers["Connection"] = "close"
                 try:
-                    response = await self._client.post(path, headers=headers)
+                    response = await self._client.post(
+                        path,
+                        json=payload,
+                        headers=headers,
+                        timeout=effective_timeout,
+                    )
                 except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
                     if allow_disconnect:
                         return None
                     if request_attempt + 1 < request_attempts:
                         continue
-                    raise NapCatError(f"NapCat WebUI 请求失败: {exc}") from exc
+                    raise NapCatTransportError(f"NapCat WebUI 请求失败: {exc}") from exc
+                except httpx.TimeoutException as exc:
+                    raise NapCatTimeoutError(f"NapCat WebUI 请求超时: {exc}") from exc
                 except httpx.HTTPError as exc:
-                    raise NapCatError(f"NapCat WebUI 请求失败: {exc}") from exc
+                    raise NapCatTransportError(f"NapCat WebUI 请求失败: {exc}") from exc
 
                 try:
                     return _decode(response)
@@ -106,10 +199,10 @@ class NapCatClient:
                 )
             except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
                 if attempt:
-                    raise NapCatError(f"无法连接 NapCat WebUI: {exc}") from exc
+                    raise NapCatTransportError(f"无法连接 NapCat WebUI: {exc}") from exc
                 continue
             except httpx.HTTPError as exc:
-                raise NapCatError(f"无法连接 NapCat WebUI: {exc}") from exc
+                raise NapCatTransportError(f"无法连接 NapCat WebUI: {exc}") from exc
             try:
                 data = _decode(response)
             except _InvalidResponse:
@@ -118,7 +211,7 @@ class NapCatClient:
                 continue
             break
         else:
-            raise NapCatError("无法连接 NapCat WebUI")
+            raise NapCatTransportError("无法连接 NapCat WebUI")
         if not isinstance(data, dict) or not data.get("Credential"):
             raise _Unauthorized("NapCat WebUI 未返回 Credential")
         self._credential = str(data["Credential"])
@@ -129,6 +222,10 @@ class NapCatClient:
 def _decode(response: httpx.Response) -> Any:
     if response.status_code == 401:
         raise _Unauthorized("Unauthorized")
+    if response.status_code == 404:
+        raise NapCatUnsupportedError(
+            f"NapCat WebUI 不支持该接口（{_response_summary(response)}）"
+        )
     try:
         payload = response.json()
     except ValueError as exc:
@@ -143,7 +240,10 @@ def _decode(response: httpx.Response) -> Any:
     if response.is_error or payload.get("code") != 0:
         if message.casefold() == "unauthorized":
             raise _Unauthorized(message)
-        raise NapCatError(message or f"NapCat WebUI API 错误: {payload.get('code')}")
+        error_text = message or f"NapCat WebUI API 错误: {payload.get('code')}"
+        if response.status_code in {502, 503, 504}:
+            raise NapCatTransportError(error_text)
+        raise NapCatError(error_text)
     return payload.get("data")
 
 
