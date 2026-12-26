@@ -101,21 +101,17 @@ monitor_task: asyncio.Task[None] | None = None
 monitor_started_at = monotonic()
 last_activity_at: float | None = None
 last_probe_at: float | None = None
-account_verified = False
-account_mismatch_notified = False
+tracked_uin: str | None = None
 
 if config.configured:
     assert config.ncqrcode_base_url is not None
     assert config.ncqrcode_token is not None
-    assert config.ncqrcode_account_id is not None
     client: NapCatClient | None = NapCatClient(
         str(config.ncqrcode_base_url),
         config.ncqrcode_token.get_secret_value(),
     )
-    account_id = config.ncqrcode_account_id
 else:
     client = None
-    account_id = None
 
 
 nc_command = on_alconna(
@@ -130,7 +126,7 @@ nc_command = on_alconna(
 async def track_bot_activity(bot: Bot, event: Event) -> None:
     """记录被监控 QQ 最近一次收到非心跳事件的时间，用于跳过空闲探活。"""
     global last_activity_at
-    if account_id is None or bot.self_id != account_id or bot.type != "OneBot V11":
+    if bot.self_id != tracked_uin or bot.type != "OneBot V11":
         return
     if event.get_type() in {"message", "notice", "request"}:
         last_activity_at = monotonic()
@@ -157,9 +153,9 @@ async def handle_nc_command(bot: Bot, session: Uninfo, action: Match[str]) -> No
 
 
 async def _subscribe(bot: Bot, session: Uninfo) -> UniMessage:
-    _require_client()
+    account_id = await _read_account(_require_client())
     target = to_target(session)
-    if bot.self_id == account_id or target.self_id == account_id:
+    if account_id and account_id in (bot.self_id, target.self_id):
         return UniMessage("不能使用被监控的 QQ 账号接收离线通知")
     await target_store.save(target)
     return UniMessage("订阅成功；后续通知将发送到当前会话")
@@ -168,17 +164,14 @@ async def _subscribe(bot: Bot, session: Uninfo) -> UniMessage:
 async def _manual_qrcode(bot: Bot, session: Uninfo) -> UniMessage:
     global last_probe_at
     current_client = _require_client()
-    assert account_id is not None
     if operation_lock.locked():
         return UniMessage("当前正在执行 NapCat 恢复或重启操作，请稍候")
     async with operation_lock:
         status = await current_client.status()
         if status.online:
-            mismatched = await _mismatched_uin(current_client)
-            if mismatched is not None:
-                return UniMessage(
-                    f"NapCat 当前登录账号为 {mismatched}，与配置的 {account_id} 不一致"
-                )
+            account_id = await _sync_account(current_client)
+            if account_id is None:
+                return UniMessage("WebUI 显示在线，但无法确认登录账号，暂无法验活")
             probe_started_at = monotonic()
             last_probe_at = probe_started_at
             probe = await probe_liveness(current_client, account_id)
@@ -201,74 +194,80 @@ async def _manual_qrcode(bot: Bot, session: Uninfo) -> UniMessage:
                     f"QQ {account_id} WebUI 显示在线，但会话验活异常（{probe.reason}），"
                     "疑似假在线；可再次执行 /nc qrcode 复核重启，或直接执行 /nc restart 强制重启"
                 )
-            if bot.self_id == account_id or to_target(session).self_id == account_id:
+            if account_id in (bot.self_id, session.self_id):
                 return UniMessage(
                     "不能通过被监控的 QQ 账号执行重启，请使用其他监控 Bot"
+                )
+            if await _sync_account(current_client) != account_id:
+                return UniMessage(
+                    "无法确认仍是刚才验活的账号，未重启 NapCat，请重新检查"
                 )
             incident.active = True
             incident.zombie = True
             incident.failures = max(incident.failures, FAILURE_THRESHOLD)
             result = await _restart_and_recover(status.qrcode)
-            return _format_manual_result(result, failure_prefix="重启 NapCat 失败")
+            return await _finish_manual_recovery(
+                result, failure_prefix="重启 NapCat 失败"
+            )
 
         incident.active = True
         incident.zombie = False
         incident.failures = max(incident.failures, FAILURE_THRESHOLD)
         result = await _recover(status, explicit=True)
-        return _format_manual_result(result, failure_prefix="获取二维码失败")
+        return await _finish_manual_recovery(result, failure_prefix="获取二维码失败")
 
 
 async def _manual_restart(bot: Bot, session: Uninfo) -> UniMessage:
     """无视在线状态强制重启 NapCat，并返回恢复在线结果或新的登录二维码。"""
     current_client = _require_client()
-    if bot.self_id == account_id or to_target(session).self_id == account_id:
-        return UniMessage("不能通过被监控的 QQ 账号执行重启，请使用其他监控 Bot")
     if operation_lock.locked():
         return UniMessage("当前正在执行 NapCat 恢复或重启操作，请稍候")
 
     async with operation_lock:
-        previous_qr: str | None = None
         try:
             current_status = await current_client.status()
-            previous_qr = current_status.qrcode
-            if current_status.online:
-                mismatched = await _mismatched_uin(current_client)
-                if mismatched is not None:
-                    return UniMessage(
-                        f"NapCat 当前登录账号为 {mismatched}，"
-                        f"与配置的 {account_id} 不一致，已中止重启"
-                    )
         except NapCatError as exc:
             logger.warning(f"重启前读取 NapCat 状态失败，继续执行强制重启: {exc!r}")
+            current_status = None
+
+        if current_status is None or current_status.online:
+            account_id = await _sync_account(current_client)
+            if account_id and account_id in (bot.self_id, session.self_id):
+                return UniMessage(
+                    "不能通过被监控的 QQ 账号执行重启，请使用其他监控 Bot"
+                )
 
         incident.active = True
         incident.failures = max(incident.failures, FAILURE_THRESHOLD)
+        previous_qr = current_status.qrcode if current_status else None
         result = await _restart_and_recover(previous_qr)
-        return _format_manual_result(result, failure_prefix="重启 NapCat 失败")
+        return await _finish_manual_recovery(result, failure_prefix="重启 NapCat 失败")
 
 
-def _format_manual_result(
+async def _finish_manual_recovery(
     result: _RecoveryResult, *, failure_prefix: str
 ) -> UniMessage:
-    """按互斥恢复结果组装手动命令回复，并同步更新故障状态。"""
+    """恢复上线后重新确认账号，根据本次恢复结果回复命令。"""
     if result.outcome == "online":
+        account_id = await _sync_account(_require_client())
+        label = f"QQ {account_id} " if account_id else ""
         incident.reset()
         if result.restarted and not result.observed_transition:
-            return UniMessage(f"已发送 NapCat 重启请求，QQ {account_id} 当前在线")
+            return UniMessage(f"已发送 NapCat 重启请求，{label}当前在线")
         if result.restarted:
-            return UniMessage(f"QQ {account_id} 已重启 NapCat，当前已恢复在线")
-        return UniMessage(f"QQ {account_id} 已恢复在线")
+            return UniMessage(f"{label}已重启 NapCat，当前已恢复在线")
+        return UniMessage(f"{label}已恢复在线")
 
     if result.outcome == "pending":
         detail = result.message or "正在等待登录完成，请稍候"
-        return UniMessage(f"QQ {account_id} {detail}")
+        return UniMessage(detail)
 
     if result.outcome == "failed":
         detail = result.message or "未知错误"
-        return UniMessage(f"QQ {account_id} {failure_prefix}：{detail}")
+        return UniMessage(f"{failure_prefix}：{detail}")
 
     if not result.qrcode:
-        return UniMessage(f"QQ {account_id} 尚未生成二维码")
+        return UniMessage("尚未生成二维码")
 
     incident.zombie = False
     incident.last_qr = result.qrcode
@@ -276,7 +275,7 @@ def _format_manual_result(
     action = "已重启 NapCat，并生成" if result.restarted else "已生成"
     return UniMessage(
         [
-            Text(f"QQ {account_id} {action}新的登录二维码："),
+            Text(f"{action}新的登录二维码："),
             Image(raw=encode_qr_png(result.qrcode), name="napcat-login.png"),
         ]
     )
@@ -294,7 +293,6 @@ async def _monitor() -> None:
 
 
 async def check_once() -> None:
-    global account_verified
     current_client = _require_client()
     async with operation_lock:
         try:
@@ -310,7 +308,6 @@ async def check_once() -> None:
             await _handle_online_status(current_client, status)
             return
 
-        account_verified = False
         incident.probe_failures = 0
         incident.zombie = False
 
@@ -337,7 +334,8 @@ async def check_once() -> None:
         incident.last_qr_attempt = now
         result = await _recover(status, explicit=False)
         if result.outcome == "online":
-            await _notify_text(f"{_prefix()} 已恢复在线")
+            account_id = await _sync_account(current_client)
+            await _notify_text(f"{_prefix(account_id)} 已恢复在线")
             incident.reset()
         elif result.outcome == "pending":
             return
@@ -354,29 +352,17 @@ async def _handle_online_status(
     current_client: NapCatClient,
     status: LoginStatus,
 ) -> None:
-    """处理 WebUI 报告在线的分支：核对账号、空闲探活并在确认假在线后自动重启。"""
-    global account_verified, account_mismatch_notified, last_probe_at
-    assert account_id is not None
-
+    """跟随当前登录账号，空闲时验活，确认假在线后自动重启。"""
+    global last_probe_at
     incident.failures = 0
     incident.failure_kind = None
-
-    if not account_verified:
-        mismatched = await _mismatched_uin(current_client)
-        if mismatched is not None:
-            if not account_mismatch_notified:
-                account_mismatch_notified = True
-                await _notify_text(
-                    f"{_prefix()} 检测到 NapCat 当前登录账号为 {mismatched}，"
-                    "与配置不一致，已暂停自动恢复"
-                )
-            return
-        account_verified = True
-        account_mismatch_notified = False
-
+    account_id = await _sync_account(current_client)
     if incident.active and not incident.zombie:
-        await _notify_text(f"{_prefix()} 已恢复在线")
+        await _notify_text(f"{_prefix(account_id)} 已恢复在线")
         incident.reset()
+        return
+
+    if account_id is None:
         return
 
     if last_activity_at is not None and (
@@ -384,7 +370,7 @@ async def _handle_online_status(
     ):
         incident.probe_failures = 0
         if incident.active and incident.zombie:
-            await _notify_text(f"{_prefix()} 已恢复在线")
+            await _notify_text(f"{_prefix(account_id)} 已恢复在线")
             incident.reset()
             return
 
@@ -416,14 +402,14 @@ async def _handle_online_status(
     if last_activity_at is not None and last_activity_at > probe_started_at:
         incident.probe_failures = 0
         if incident.active and incident.zombie:
-            await _notify_text(f"{_prefix()} 已恢复在线")
+            await _notify_text(f"{_prefix(account_id)} 已恢复在线")
             incident.reset()
         return
 
     if probe.verdict == "healthy":
         incident.probe_failures = 0
         if incident.active:
-            await _notify_text(f"{_prefix()} 已恢复在线")
+            await _notify_text(f"{_prefix(account_id)} 已恢复在线")
             incident.reset()
         return
 
@@ -434,21 +420,13 @@ async def _handle_online_status(
     if not incident.active:
         if incident.probe_failures < FAILURE_THRESHOLD:
             return
-        # 触发自动重启前再次核对当前登录 QQ 号
-        mismatched = await _mismatched_uin(current_client)
-        if mismatched is not None:
-            account_verified = False
-            if not account_mismatch_notified:
-                account_mismatch_notified = True
-                await _notify_text(
-                    f"{_prefix()} 检测到 NapCat 当前登录账号为 {mismatched}，"
-                    "与配置不一致，已暂停自动恢复"
-                )
+        # 验活期间可能已换号，不能用旧账号的结果重启新会话。
+        if await _sync_account(current_client) != account_id:
             return
         incident.active = True
         incident.zombie = True
         await _notify_text(
-            f"{_prefix()} 检测到假在线（{probe.reason}），正在自动重启 NapCat"
+            f"{_prefix(account_id)} 检测到假在线（{probe.reason}），正在自动重启 NapCat"
         )
 
     if incident.restart_attempted:
@@ -456,17 +434,20 @@ async def _handle_online_status(
 
     result = await _restart_and_recover(status.qrcode)
     if result.outcome == "online":
+        account_id = await _sync_account(current_client)
+        if account_id is None:
+            return
         post_probe_started_at = monotonic()
         last_probe_at = post_probe_started_at
         post_probe = await probe_liveness(current_client, account_id)
         if (
             last_activity_at is not None and last_activity_at > post_probe_started_at
         ) or post_probe.verdict == "healthy":
-            await _notify_text(f"{_prefix()} 已恢复在线")
+            await _notify_text(f"{_prefix(account_id)} 已恢复在线")
             incident.reset()
         elif post_probe.verdict == "suspect":
             await _notify_text(
-                f"{_prefix()} 自动重启后仍疑似假在线（{post_probe.reason}），"
+                f"{_prefix(account_id)} 自动重启后仍疑似假在线（{post_probe.reason}），"
                 "请排查或手动执行 /nc restart"
             )
     elif result.outcome == "pending":
@@ -486,16 +467,29 @@ async def _handle_online_status(
             incident.qr_count += 1
 
 
-async def _mismatched_uin(current_client: NapCatClient) -> str | None:
-    """核对 NapCat 当前登录 QQ 与配置是否一致，明确不一致时返回实际登录 QQ 号。"""
+async def _read_account(current_client: NapCatClient) -> str | None:
+    """账号查询失败时仍允许订阅和手动恢复。"""
     try:
-        actual_uin = await current_client.login_uin()
+        return await current_client.login_uin()
     except NapCatError as exc:
-        logger.debug(f"核对 NapCat 当前登录账号跳过: {exc!r}")
+        logger.debug(f"无法读取 NapCat 登录账号: {exc!r}")
         return None
-    if actual_uin and actual_uin != account_id:
-        return actual_uin
-    return None
+
+
+async def _sync_account(current_client: NapCatClient) -> str | None:
+    """在操作锁内更新验活所属账号，查询失败时不拿上次的号码代替。"""
+    global tracked_uin, last_activity_at, last_probe_at
+    account_id = await _read_account(current_client)
+    if account_id is None:
+        return None
+    if tracked_uin is not None and tracked_uin != account_id:
+        last_activity_at = None
+        last_probe_at = None
+        incident.probe_failures = 0
+        if incident.zombie:
+            incident.reset()
+    tracked_uin = account_id
+    return account_id
 
 
 async def _recover(status: LoginStatus, *, explicit: bool) -> _RecoveryResult:
@@ -544,10 +538,8 @@ async def _recover(status: LoginStatus, *, explicit: bool) -> _RecoveryResult:
 
 async def _restart_and_recover(previous_qr: str | None) -> _RecoveryResult:
     """触发 NapCat 重启，并在恢复窗口内等待自动上线或生成新二维码。"""
-    global account_verified
     current_client = _require_client()
     incident.restart_attempted = True
-    account_verified = False
     try:
         await current_client.restart()
         await asyncio.sleep(RESTART_GRACE)
@@ -807,12 +799,12 @@ async def _notify(message: UniMessage) -> bool:
 
 def _require_client() -> NapCatClient:
     if client is None:
-        raise ValueError("尚未配置 NapCat 地址、密钥和 QQ 号")
+        raise ValueError("尚未配置 NapCat 地址和密钥")
     return client
 
 
-def _prefix() -> str:
-    return f"[NapCat] QQ {account_id}"
+def _prefix(account_id: str | None = None) -> str:
+    return f"[NapCat] QQ {account_id}" if account_id else "[NapCat]"
 
 
 driver = get_driver()

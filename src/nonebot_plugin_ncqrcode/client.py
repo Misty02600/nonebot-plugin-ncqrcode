@@ -107,9 +107,10 @@ class NapCatClient:
     async def login_uin(self) -> str | None:
         """读取 NapCat WebUI 当前登录的 QQ 号，未登录或无数据时返回 None。"""
         data = await self._post("/api/QQLogin/GetQQLoginInfo")
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or data.get("online") is False:
             return None
-        return _optional_text(data.get("uin"))
+        uin = str(data.get("uin", "")).strip()
+        return uin if uin.isdecimal() and uin != "0" else None
 
     async def debug_call(
         self,

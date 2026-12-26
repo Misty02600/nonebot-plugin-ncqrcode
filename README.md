@@ -33,9 +33,6 @@ NCQRCODE_BASE_URL=http://127.0.0.1:6099
 # NapCat WebUI 的访问密钥
 NCQRCODE_TOKEN=Napcat WebUI 密钥
 
-# 需要监控和恢复登录的 QQ 号
-NCQRCODE_ACCOUNT_ID=被监控的 QQ 号
-
 # 每次掉线最多向订阅目标发送二维码的次数，默认为 5
 NCQRCODE_MAX_QR_NOTIFICATIONS=5
 ```

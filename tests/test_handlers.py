@@ -37,7 +37,7 @@ class _FakeClient:
         refresh_results: list[RefreshResult | Exception] | None = None,
         qrcode_results: list[str | Exception] | None = None,
         restart_error: Exception | None = None,
-        uin: str | None = "123456789",
+        uin: str | Exception | None = "123456789",
         debug_responses: dict[str, Any] | None = None,
     ) -> None:
         from nonebot_plugin_ncqrcode.client import RefreshResult
@@ -48,7 +48,8 @@ class _FakeClient:
         )
         self._qrcode_results = list(qrcode_results or [])
         self._restart_error = restart_error
-        self._uin = uin
+        self.uin = uin
+        self.probed_accounts: list[str] = []
         self._debug_responses: dict[str, Any] = (
             dict(debug_responses)
             if debug_responses is not None
@@ -61,7 +62,9 @@ class _FakeClient:
         self.debug_calls: list[str] = []
 
     async def login_uin(self) -> str | None:
-        return self._uin
+        if isinstance(self.uin, Exception):
+            raise self.uin
+        return self.uin
 
     async def debug_call(
         self,
@@ -73,6 +76,8 @@ class _FakeClient:
         from nonebot_plugin_ncqrcode.client import NapCatUnsupportedError
 
         self.debug_calls.append(action)
+        if action == "get_stranger_info" and params:
+            self.probed_accounts.append(params["user_id"])
         if action not in self._debug_responses:
             raise NapCatUnsupportedError(f"unsupported: {action}")
         entry = self._debug_responses[action]
@@ -173,8 +178,7 @@ async def patched_handlers(
     )
     monkeypatch.setattr(handlers, "last_activity_at", None)
     monkeypatch.setattr(handlers, "last_probe_at", None)
-    monkeypatch.setattr(handlers, "account_verified", False)
-    monkeypatch.setattr(handlers, "account_mismatch_notified", False)
+    monkeypatch.setattr(handlers, "tracked_uin", None)
     handlers.incident.reset()
     yield handlers
     handlers.incident.reset()
@@ -188,6 +192,7 @@ def test_plugin_loads(app: App):
     assert __plugin_meta__.supported_adapters
     assert "restart" in __plugin_meta__.usage
     assert config.ncqrcode_max_qr_notifications == 3
+    assert config.configured
     assert nc_command is not None
 
 
@@ -252,6 +257,7 @@ async def test_nc_restart_from_online_returns_new_qrcode_after_transition(
     assert fake_client.restart_calls == 1
     assert patched_handlers.incident.last_qr == "https://qr.test/fresh"
     assert len(sent_messages) == 1
+    assert "123456789" not in sent_messages[0].extract_plain_text()
     assert (
         "已重启 NapCat，并生成新的登录二维码" in sent_messages[0].extract_plain_text()
     )
@@ -377,9 +383,7 @@ async def test_nc_restart_fails_fast_on_non_transport_error(
         ctx.receive_event(bot, event)
         ctx.should_call_send(
             event,
-            Message(
-                [MessageSegment.text("QQ 123456789 重启 NapCat 失败：Unauthorized")]
-            ),
+            Message([MessageSegment.text("重启 NapCat 失败：Unauthorized")]),
         )
         ctx.should_finished()
 
@@ -415,13 +419,7 @@ async def test_nc_qrcode_does_not_interrupt_qr_scanned_login(
         ctx.receive_event(bot, event)
         ctx.should_call_send(
             event,
-            Message(
-                [
-                    MessageSegment.text(
-                        "QQ 123456789 二维码已扫描，正在等待手机端确认登录"
-                    )
-                ]
-            ),
+            Message([MessageSegment.text("二维码已扫描，正在等待手机端确认登录")]),
         )
         ctx.should_finished()
 
@@ -546,10 +544,12 @@ async def test_check_once_separates_failure_kinds_and_tracks_qr_delivery_only_on
 
 
 @pytest.mark.asyncio
-async def test_nc_qrcode_on_zombie_warns_first_then_restarts_on_second_call(
+@pytest.mark.parametrize("switch_during_probe", [False, True])
+async def test_nc_qrcode_restarts_only_after_confirming_same_account(
     app: App,
     monkeypatch: pytest.MonkeyPatch,
     patched_handlers: Any,
+    switch_during_probe: bool,
 ) -> None:
     from nonebot_plugin_ncqrcode.client import LoginStatus, NapCatTimeoutError
 
@@ -594,7 +594,14 @@ async def test_nc_qrcode_on_zombie_warns_first_then_restarts_on_second_call(
     assert fake_client.restart_calls == 0
     assert patched_handlers.incident.probe_failures == 1
 
-    # 二次 /nc qrcode 复核仍异常 -> 直接重启并返回新二维码
+    if switch_during_probe:
+
+        async def switch_account() -> str:
+            return "999888777" if len(fake_client.probed_accounts) == 2 else "123456789"
+
+        monkeypatch.setattr(fake_client, "login_uin", switch_account)
+
+    # 二次复核期间切换账号时，旧账号的异常不能触发重启。
     sent_messages: list[Message] = []
     async with app.test_matcher(patched_handlers.nc_command) as ctx:
         adapter = nonebot.get_adapter(OnebotV11Adapter)
@@ -611,8 +618,12 @@ async def test_nc_qrcode_on_zombie_warns_first_then_restarts_on_second_call(
         ctx.receive_event(bot, _make_private_event("/nc qrcode", self_id=987654321))
         ctx.should_finished()
 
-    assert fake_client.restart_calls == 1
     assert len(sent_messages) == 1
+    if switch_during_probe:
+        assert fake_client.restart_calls == 0
+        assert "未重启" in sent_messages[0].extract_plain_text()
+        return
+    assert fake_client.restart_calls == 1
     assert (
         "已重启 NapCat，并生成新的登录二维码" in sent_messages[0].extract_plain_text()
     )
@@ -620,37 +631,55 @@ async def test_nc_qrcode_on_zombie_warns_first_then_restarts_on_second_call(
 
 
 @pytest.mark.asyncio
-async def test_nc_restart_aborts_when_logged_in_uin_mismatches_config(
-    app: App,
-    monkeypatch: pytest.MonkeyPatch,
-    patched_handlers: Any,
+@pytest.mark.parametrize("known", [True, False])
+async def test_subscribe_checks_current_account_only_when_known(
+    app: App, monkeypatch: pytest.MonkeyPatch, patched_handlers: Any, known: bool
+) -> None:
+    from nonebot_plugin_ncqrcode.client import NapCatTransportError
+
+    fake_client = _FakeClient(
+        [], uin="987654321" if known else NapCatTransportError("timeout")
+    )
+    monkeypatch.setattr(patched_handlers, "client", fake_client)
+    expected = (
+        "不能使用被监控的 QQ 账号接收离线通知"
+        if known
+        else "订阅成功；后续通知将发送到当前会话"
+    )
+    async with app.test_matcher(patched_handlers.nc_command) as ctx:
+        bot = ctx.create_bot(
+            base=Bot, adapter=nonebot.get_adapter(OnebotV11Adapter), self_id="987654321"
+        )
+        event = _make_private_event("/nc subscribe")
+        ctx.receive_event(bot, event)
+        ctx.should_call_send(event, Message(expected))
+        ctx.should_finished()
+
+    target = await patched_handlers.target_store.load()
+    if known:
+        assert target is None
+    else:
+        assert target.self_id == "987654321"
+
+
+@pytest.mark.asyncio
+async def test_restart_allowed_without_account(
+    app: App, monkeypatch: pytest.MonkeyPatch, patched_handlers: Any
 ) -> None:
     from nonebot_plugin_ncqrcode.client import LoginStatus
 
-    fake_client = _FakeClient(
-        [LoginStatus(online=True, offline=False)],
-        uin="999888777",
-    )
+    fake_client = _FakeClient([LoginStatus(online=True, offline=False)], uin=None)
     monkeypatch.setattr(patched_handlers, "client", fake_client)
-
+    monkeypatch.setattr(patched_handlers, "tracked_uin", "987654321")
     async with app.test_matcher(patched_handlers.nc_command) as ctx:
-        adapter = nonebot.get_adapter(OnebotV11Adapter)
-        bot = ctx.create_bot(base=Bot, adapter=adapter, self_id="987654321")
-        event = _make_private_event("/nc restart", self_id=987654321)
-        ctx.receive_event(bot, event)
-        ctx.should_call_send(
-            event,
-            Message(
-                [
-                    MessageSegment.text(
-                        "NapCat 当前登录账号为 999888777，与配置的 123456789 不一致，已中止重启"
-                    )
-                ]
-            ),
+        bot = ctx.create_bot(
+            base=Bot, adapter=nonebot.get_adapter(OnebotV11Adapter), self_id="987654321"
         )
+        event = _make_private_event("/nc restart")
+        ctx.receive_event(bot, event)
+        ctx.should_call_send(event, Message("已发送 NapCat 重启请求，当前在线"))
         ctx.should_finished()
-
-    assert fake_client.restart_calls == 0
+    assert fake_client.restart_calls == 1
 
 
 @pytest.mark.asyncio
@@ -721,11 +750,13 @@ async def test_check_once_zombie_auto_restarts_once_and_recovers_after_qr_login(
     assert patched_handlers.incident.last_qr == "https://qr.test/fresh"
     assert patched_handlers.incident.qr_count == 1
     assert any("检测到假在线" in text for text in delivered)
+    assert "123456789" not in delivered[-1]
+    fake_client.uin = "999888777"
 
     # 用户扫码恢复在线 -> 立刻通知已恢复并重置故障
     await patched_handlers.check_once()
     assert patched_handlers.incident.active is False
-    assert any("已恢复在线" in text for text in delivered)
+    assert "QQ 999888777 已恢复在线" in delivered[-1]
 
 
 @pytest.mark.asyncio
@@ -779,38 +810,30 @@ async def test_check_once_does_not_loop_restart_if_still_zombie_after_auto_resta
 
 
 @pytest.mark.asyncio
-async def test_check_once_pauses_auto_recovery_on_uin_mismatch(
-    monkeypatch: pytest.MonkeyPatch,
-    patched_handlers: Any,
+async def test_check_once_does_not_carry_probe_failures_across_accounts(
+    monkeypatch: pytest.MonkeyPatch, patched_handlers: Any
 ) -> None:
-    from nonebot_plugin_alconna import Target, UniMessage
-
     from nonebot_plugin_ncqrcode.client import LoginStatus, NapCatTimeoutError
 
     fake_client = _FakeClient(
         [LoginStatus(online=True, offline=False)],
-        uin="999888777",
         debug_responses={
             "get_stranger_info": NapCatTimeoutError("timeout"),
             "get_clientkey": {"clientkey": ""},
         },
     )
     monkeypatch.setattr(patched_handlers, "client", fake_client)
-    await patched_handlers.target_store.save(Target(id="999999", private=True))
-
-    delivered: list[str] = []
-
-    async def _fake_send(self: UniMessage[Any], *, target: Target) -> None:
-        delivered.append(str(self))
-
-    monkeypatch.setattr(UniMessage, "send", _fake_send)
 
     await patched_handlers.check_once()
+    fake_client.uin = None
     await patched_handlers.check_once()
-    assert fake_client.debug_calls == []
+    assert fake_client.probed_accounts == ["123456789"]
+
+    fake_client.uin = "999888777"
+    await patched_handlers.check_once()
+    assert fake_client.probed_accounts == ["123456789", "999888777"]
     assert fake_client.restart_calls == 0
-    assert len(delivered) == 1
-    assert "999888777" in delivered[0]
+    assert patched_handlers.incident.probe_failures == 1
 
 
 @pytest.mark.asyncio
@@ -820,6 +843,8 @@ async def test_track_bot_activity_ignores_heartbeat_and_records_real_message(
 ) -> None:
     from nonebot.adapters.onebot.v11 import HeartbeatMetaEvent
     from nonebot.adapters.onebot.v11.event import Status
+
+    patched_handlers.tracked_uin = "123456789"
 
     async with app.test_api() as ctx:
         adapter = nonebot.get_adapter(OnebotV11Adapter)

@@ -254,6 +254,8 @@ async def test_login_uin_and_debug_call_error_classification() -> None:
         NapCatUnsupportedError,
     )
 
+    login_info = {"uin": "3684692501", "online": True}
+
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/auth/login":
             return httpx.Response(
@@ -263,7 +265,7 @@ async def test_login_uin_and_debug_call_error_classification() -> None:
         if request.url.path == "/api/QQLogin/GetQQLoginInfo":
             return httpx.Response(
                 200,
-                json={"code": 0, "data": {"uin": "3684692501", "online": True}},
+                json={"code": 0, "data": login_info},
             )
         body = json.loads(request.content)
         action = body["action"]
@@ -311,6 +313,8 @@ async def test_login_uin_and_debug_call_error_classification() -> None:
     client = await _mock_client(handler)
     try:
         assert await client.login_uin() == "3684692501"
+        login_info["online"] = False
+        assert await client.login_uin() is None
         profile = await client.debug_call(
             "get_stranger_info",
             {"user_id": "3684692501", "no_cache": True},
